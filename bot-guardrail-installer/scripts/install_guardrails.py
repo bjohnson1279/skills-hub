@@ -346,7 +346,7 @@ def install_for_repo(repo_dir, dry_run=False, commit_and_push=False):
             "Reject Bot CI Workflow Tampering" not in curr_wf or 
             "patch_.*" not in curr_wf or
             "DELETED_JOURNAL" not in curr_wf or
-            "\\.diff\\$" not in curr_wf or
+            "\\.diff$" not in curr_wf or
             "--diff-filter=d" not in curr_wf or
             # Merges without waiting for CI
             "--squash || true" in curr_wf):
