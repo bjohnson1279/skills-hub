@@ -148,18 +148,48 @@ jobs:
     name: Fast-Track Auto-Merge
     runs-on: ubuntu-latest
     needs: audit-bot-pr
+    timeout-minutes: 30
     permissions:
+      actions: read
       contents: write
       pull-requests: write
     if: github.event_name == 'pull_request' && (contains(github.actor, 'jules') || contains(github.actor, 'sentinel') || contains(github.actor, 'dependabot') || contains(github.actor, 'bolt') || contains(github.actor, 'palette') || contains(github.head_ref, 'sentinel') || contains(github.head_ref, 'jules') || contains(github.head_ref, 'bolt') || contains(github.head_ref, 'palette'))
     steps:
-      - name: Enable Auto-Merge
+      - name: Wait for CI to pass
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_WORKFLOW: __CI_WORKFLOW__
         run: |
-          echo "Enabling squash merge for PR #${{ github.event.pull_request.number }}"
-          # Only use --squash, do NOT use --auto or gh pr review --approve unless branch protection is enforced
-          gh pr merge ${{ github.event.pull_request.number }} -R ${{ github.repository }} --squash || true
+          # Nothing else is guaranteed to stop a merge when CI fails, so find the CI run
+          # for this exact commit, wait for it to finish, and require success.
+          run_id=""
+          for _ in $(seq 1 30); do
+            run_id=$(gh run list --workflow "$CI_WORKFLOW" --event pull_request --commit "$HEAD_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)
+            [ -n "$run_id" ] && break
+            sleep 10
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::No $CI_WORKFLOW run found for $HEAD_SHA. Refusing to merge."
+            exit 1
+          fi
+          # The job's timeout-minutes bounds this loop.
+          until result=$(gh run view "$run_id" --json status,conclusion --jq '"\\(.status) \\(.conclusion)"') && [ "${result%% *}" = "completed" ]; do
+            sleep 15
+          done
+          if [ "$result" != "completed success" ]; then
+            echo "::error::CI run $run_id ended as '$result'. Refusing to merge."
+            exit 1
+          fi
+
+      - name: Merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
 """
 
 JULES_DIRECTIVE_BLOCK = """
@@ -286,6 +316,14 @@ def run_cmd(cmd, cwd=None):
     except Exception as e:
         return None, str(e)
 
+def detect_ci_workflow(workflow_dir):
+    """Name of the workflow the merge step waits for. A missing one blocks merges."""
+    for name in ("ci.yml", "ci.yaml", "test.yml", "tests.yml"):
+        if os.path.exists(os.path.join(workflow_dir, name)):
+            return name
+    print("  [WARN] No CI workflow found: bot PRs will not merge until ci.yml exists")
+    return "ci.yml"
+
 def install_for_repo(repo_dir, dry_run=False, commit_and_push=False):
     print(f"Processing repository: {repo_dir}")
     if not os.path.exists(os.path.join(repo_dir, ".git")):
@@ -308,8 +346,10 @@ def install_for_repo(repo_dir, dry_run=False, commit_and_push=False):
             "Reject Bot CI Workflow Tampering" not in curr_wf or 
             "patch_.*" not in curr_wf or
             "DELETED_JOURNAL" not in curr_wf or
-            "\\.diff\\$" not in curr_wf or
-            "--diff-filter=d" not in curr_wf):
+            "\\.diff$" not in curr_wf or
+            "--diff-filter=d" not in curr_wf or
+            # Merges without waiting for CI
+            "--squash || true" in curr_wf):
             needs_workflow_write = True
 
     if needs_workflow_write:
@@ -317,7 +357,7 @@ def install_for_repo(repo_dir, dry_run=False, commit_and_push=False):
         if not dry_run:
             os.makedirs(workflow_dir, exist_ok=True)
             with open(workflow_file, "w", encoding="utf-8") as f:
-                f.write(BOT_GUARD_YML.strip() + "\n")
+                f.write(BOT_GUARD_YML.replace("__CI_WORKFLOW__", detect_ci_workflow(workflow_dir)).strip() + "\n")
             modified = True
     else:
         print("  [OK] .github/workflows/bot-guard.yml already up to date")
